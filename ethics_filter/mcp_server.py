@@ -1,72 +1,63 @@
-"""Ethics Filter — MCP Server.
+"""Ethics Filter — MCP server.
 
-Provides the ethics evaluation engine as MCP tools and resources.
-Any MCP-compatible host (Claude Desktop, Claude Code, Cursor, Copilot, etc.)
-can connect and use the Ethics Filter.
+Exposes the ethics evaluation engine as MCP tools and resources so any
+MCP-compatible host (Claude Code, Cursor, Copilot, Cline, Hermes, ...) can
+evaluate decisions through the filter.
 
 Usage:
-    uv run ethics-filter-mcp           # stdio transport (default for local tools)
-    uv run ethics-filter-mcp --sse     # SSE transport (for remote connections)
+    uv run --extra mcp ethics-filter-mcp                  # stdio (default)
+    uv run --extra mcp ethics-filter-mcp --transport sse  # SSE
+    uv run --extra mcp ethics-filter-mcp --transport http # HTTP
 """
 
 from __future__ import annotations
+
+import argparse
 import json
 import sys
-from typing import Any
+from typing import Any, Optional
 
-from ethics_filter.engine import (
-    get_enabled_modules,
-    get_constitution,
-    get_module_content,
-    load_constitutions,
-    list_available_modules,
-    check_relevance,
-    build_evaluation_prompt,
-    MODULE_NAMES,
-    MODULE_EMOJI,
-)
+from ethics_filter import engine as engine
+from ethics_filter.engine import MODULE_NAMES
 
-# ---------------------------------------------------------------------------
-# MCP server using the official Python MCP SDK
-# ---------------------------------------------------------------------------
 
 def create_server():
     """Create and return the MCP server with all tools and resources."""
     try:
         from mcp.server.fastmcp import FastMCP
-    except ImportError:
+    except ImportError as exc:
         print(
-            "Error: The 'mcp' package is required.\n"
-            "Install it with: uv add mcp  or  pip install mcp",
+            "Error: the 'mcp' package is required. Install it with:\n"
+            "  uv sync --extra mcp   (or)   pip install ethics-filter[mcp]",
             file=sys.stderr,
         )
-        sys.exit(1)
+        raise SystemExit(1) from exc
 
     mcp = FastMCP("Ethics Filter")
 
-    # -----------------------------------------------------------------------
+    # ------------------------------------------------------------------
     # Tools
-    # -----------------------------------------------------------------------
+    # ------------------------------------------------------------------
 
     @mcp.tool()
     def determine_relevant_modules(
         decision: str,
         context: str = "",
-        constitution: str = "maximalist",
+        constitution: str = "small-business-ethical",
     ) -> str:
-        """Determine which ethical modules are relevant to a decision based on keyword analysis.
+        """Determine which ethical modules apply to a decision.
 
         Args:
             decision: The proposed action or decision to evaluate.
-            context: Additional background context about the decision.
-            constitution: Which constitution preset to use (maximalist, small-business-ethical,
-                         corporate-governance, startup-quick, personal-reflection, minimal-safe).
+            context: Additional background context.
+            constitution: Preset name (small-business-ethical, maximalist,
+                corporate-governance, startup-quick, personal-reflection,
+                minimal-safe).
         """
-        cons = get_constitution(constitution)
-        enabled = get_enabled_modules(decision, context, cons)
+        cons = engine.get_constitution(constitution)
+        enabled = engine.determine_relevant_modules(decision, context, cons)
         return json.dumps({
             "constitution": cons.name,
-            "constitution_description": cons.description,
             "strictness": cons.strictness,
             "enabled_modules": enabled,
             "total": len(enabled),
@@ -74,60 +65,51 @@ def create_server():
 
     @mcp.tool()
     def get_module_details(module_name: str) -> str:
-        """Get the full criteria and scoring rubric for a specific ethical module.
+        """Get the full criteria and scoring rubric for a module.
 
         Args:
-            module_name: One of: environmental, fairness, transparency,
-                        conscious-leadership, ethical-framework, compliance.
+            module_name: One of environmental, fairness, transparency,
+                conscious-leadership, ethical-framework, compliance.
         """
         if module_name not in MODULE_NAMES:
-            available = ", ".join(MODULE_NAMES)
             return json.dumps({
-                "error": f"Unknown module '{module_name}'. Available: {available}"
+                "error": f"Unknown module '{module_name}'. "
+                         f"Available: {', '.join(MODULE_NAMES)}"
             })
-        content = get_module_content(module_name)
-        emoji = MODULE_EMOJI.get(module_name, "")
+        meta = next(m for m in engine.list_modules() if m["name"] == module_name)
         return json.dumps({
             "name": module_name,
-            "emoji": emoji,
-            "content": content,
+            "title": meta["title"],
+            "description": meta["description"],
+            "content": engine.get_module_content(module_name),
         }, indent=2)
 
     @mcp.tool()
     def list_constitutions() -> str:
-        """List all available constitution presets with descriptions."""
-        data = load_constitutions()
-        presets = []
-        for key, val in data["presets"].items():
-            presets.append({
-                "id": key,
-                "name": val["name"],
-                "description": val.get("description", ""),
-                "strictness": val.get("strictness", "moderate"),
-                "modules_enabled": sum(1 for v in val["modules"].values() if v),
-                "modules_total": len(val["modules"]),
-            })
+        """List all available constitution presets."""
         return json.dumps({
-            "presets": presets,
-            "strictness_levels": data["strictness_levels"],
+            "presets": engine.list_constitutions(),
+            "strictness_levels": engine.load_constitutions()["strictness_levels"],
         }, indent=2)
 
     @mcp.tool()
-    def get_constitution_details(name: str = "maximalist") -> str:
+    def get_constitution_details(name: str = "small-business-ethical") -> str:
         """Get the full configuration of a constitution preset.
 
         Args:
-            name: Preset name (maximalist, small-business-ethical, corporate-governance,
-                 startup-quick, personal-reflection, minimal-safe).
+            name: Preset name.
         """
-        cons = get_constitution(name)
-        data = load_constitutions()
-        thresholds = data["strictness_levels"].get(cons.strictness, {})
+        cons = engine.get_constitution(name)
+        thresholds = engine.get_thresholds(cons.strictness)
         return json.dumps({
+            "id": name,
             "name": cons.name,
             "description": cons.description,
             "strictness": cons.strictness,
-            "thresholds": thresholds,
+            "thresholds": {
+                "red_below": thresholds.red_below,
+                "green_at_or_above": thresholds.green_at_or_above,
+            },
             "modules": cons.modules,
         }, indent=2)
 
@@ -135,84 +117,144 @@ def create_server():
     def build_prompt(
         decision: str,
         context: str = "",
-        constitution: str = "maximalist",
+        constitution: str = "small-business-ethical",
     ) -> str:
         """Build a complete evaluation prompt with module criteria embedded.
 
-        The host LLM can use this prompt directly to produce a scored evaluation.
-        Returns structured instructions including which modules are relevant,
-        their full criteria content, and the output format required.
-
-        Args:
-            decision: The proposed action or decision to evaluate.
-            context: Additional background context about the decision.
-            constitution: Which constitution preset to use.
+        The host LLM answers the returned 'prompt' with JSON matching the
+        returned 'json_schema', then feeds the answer to 'evaluate'.
         """
-        result = build_evaluation_prompt(decision, context, constitution)
+        result = engine.build_evaluation_prompt(decision, context, constitution)
         return json.dumps({
-            "enabled_modules": result["enabled_modules"],
             "constitution": result["constitution"],
             "strictness": result["strictness"],
+            "enabled_modules": result["enabled_modules"],
             "thresholds": result["thresholds"],
+            "json_schema": result["json_schema"],
             "prompt": result["prompt"],
         }, indent=2)
 
-    # -----------------------------------------------------------------------
+    @mcp.tool()
+    def evaluate(
+        decision: str,
+        context: str = "",
+        constitution: str = "small-business-ethical",
+        scores: Optional[dict] = None,
+        reasoning: str = "",
+    ) -> str:
+        """Evaluate a decision and return a scored verdict.
+
+        Args:
+            decision: The proposed action or decision.
+            context: Additional background context.
+            constitution: Preset name.
+            scores: JSON object mapping module names to 0-100 scores for every
+                relevant module (e.g. {"fairness": 90, "compliance": 60}).
+                If omitted, returns the evaluation brief instead of a verdict.
+            reasoning: Optional summary of the evaluation.
+        """
+        try:
+            if scores:
+                result = engine.evaluate(
+                    action=decision,
+                    context=context,
+                    module_scores=scores,
+                    constitution_name=constitution,
+                    reasoning=reasoning,
+                )
+                return json.dumps(result.to_dict(), indent=2)
+            brief = engine.build_evaluation_prompt(decision, context, constitution)
+            return json.dumps({
+                "status": "scores_required",
+                "constitution": brief["constitution"],
+                "strictness": brief["strictness"],
+                "enabled_modules": brief["enabled_modules"],
+                "thresholds": brief["thresholds"],
+                "json_schema": brief["json_schema"],
+                "prompt": brief["prompt"],
+            }, indent=2)
+        except ValueError as exc:
+            return json.dumps({"error": str(exc)}, indent=2)
+
+    @mcp.tool()
+    def audit_tail(tail: int = 20) -> str:
+        """Return the most recent audit records.
+
+        Args:
+            tail: Number of records to return.
+        """
+        return json.dumps(engine.read_audit_log(tail=tail), indent=2)
+
+    # ------------------------------------------------------------------
     # Resources
-    # -----------------------------------------------------------------------
+    # ------------------------------------------------------------------
 
     @mcp.resource("ethics://modules")
     def all_modules() -> str:
         """List all available ethical modules."""
-        modules = list_available_modules()
-        lines = ["# Available Ethical Modules\n"]
-        for m in modules:
-            lines.append(f"- {m['emoji']} **{m['name']}**")
+        lines = ["# Available Ethical Modules", ""]
+        for m in engine.list_modules():
+            always = " (always relevant)" if m["always_relevant"] else ""
+            lines.append(f"- **{m['name']}** — {m['title']}{always}")
+            lines.append(f"  {m['description']}")
         return "\n".join(lines)
 
     @mcp.resource("ethics://module/{name}")
     def module_content(name: str) -> str:
         """Get the full content of a module by name."""
-        return get_module_content(name)
+        return engine.get_module_content(name)
 
     @mcp.resource("ethics://constitutions")
     def constitutions_resource() -> str:
         """List all constitution presets."""
-        data = load_constitutions()
-        lines = ["# Constitution Presets\n"]
-        for key, val in data["presets"].items():
-            enabled = [k for k, v in val["modules"].items() if v]
+        lines = ["# Constitution Presets", ""]
+        for c in engine.list_constitutions():
             lines.append(
-                f"- **{val['name']}** (`{key}`): {val.get('description', '')} "
-                f"[Modules: {', '.join(enabled)}]"
+                f"- **{c['name']}** (`{c['id']}`, {c['strictness']}): "
+                f"{c['description']} [Modules: {', '.join(c['modules_enabled'])}]"
             )
         return "\n".join(lines)
 
     @mcp.resource("ethics://constitution/{name}")
     def constitution_resource(name: str) -> str:
         """Get the full constitution preset configuration."""
-        cons = get_constitution(name)
-        data = load_constitutions()
-        thresholds = data["strictness_levels"].get(cons.strictness, {})
-        enabled = [k for k, v in cons.modules.items() if v]
-        disabled = [k for k, v in cons.modules.items() if not v]
+        cons = engine.get_constitution(name)
+        thresholds = engine.get_thresholds(cons.strictness)
         return json.dumps({
+            "id": name,
             "name": cons.name,
             "description": cons.description,
             "strictness": cons.strictness,
-            "red_threshold": thresholds.get("red_threshold"),
-            "green_threshold": thresholds.get("green_threshold"),
-            "modules_enabled": enabled,
-            "modules_disabled": disabled,
+            "red_below": thresholds.red_below,
+            "green_at_or_above": thresholds.green_at_or_above,
+            "modules_enabled": [k for k, v in cons.modules.items() if v],
+            "modules_disabled": [k for k, v in cons.modules.items() if not v],
         }, indent=2)
 
     return mcp
 
 
-def main():
-    """Run the MCP server with stdio transport (default for local tools)."""
+def main(argv: Optional[list[str]] = None) -> None:
+    parser = argparse.ArgumentParser(description="Ethics Filter MCP server")
+    parser.add_argument(
+        "--transport",
+        choices=["stdio", "sse", "http"],
+        default="stdio",
+        help="Transport (default: stdio)",
+    )
+    parser.add_argument(
+        "--host", default="127.0.0.1", help="Bind host for sse/http"
+    )
+    parser.add_argument(
+        "--port", type=int, default=8000, help="Bind port for sse/http"
+    )
+    args = parser.parse_args(argv)
+
     mcp = create_server()
-    mcp.run(transport="stdio")
+    if args.transport == "stdio":
+        mcp.run(transport="stdio")
+    else:
+        mcp.run(transport=args.transport, host=args.host, port=args.port)
 
 
 if __name__ == "__main__":
